@@ -76,11 +76,7 @@ class Ftp : Service() {
         activity = bridgeContext.webActivity
     }
 
-    override fun execute(
-        action: String,
-        args: JSONArray,
-        callback: Callback
-    ): Boolean {
+    override fun execute(action: String, args: JSONArray, callback: Callback): Boolean {
         return try {
             when (action) {
                 "connect" -> connect(args, callback)
@@ -112,7 +108,6 @@ class Ftp : Service() {
             false
         }
     }
-
     @JvmOverloads
     fun connect(args: JSONArray, callback: Callback, isRetry: Boolean = false) {
         val host = args.optString(0)
@@ -145,11 +140,7 @@ class Ftp : Service() {
                     Log.d(TAG, "FTPClient ($ftpId) disconnecting...")
                 }
 
-                ftp = if (secure) {
-                    ProtectedFtpClient(SSLContext.getDefault())
-                } else {
-                    PlainFtpClient()
-                }
+                ftp = if (secure) ProtectedFtpClient(SSLContext.getDefault()) else PlainFtpClient()
                 ftp.controlEncoding = StandardCharsets.UTF_8.name()
                 ftp.setDataTimeout(DATA_TIMEOUT)
                 Log.d(TAG, "FTPClient ($ftpId) connecting...")
@@ -168,17 +159,14 @@ class Ftp : Service() {
                 Log.d(TAG, "FTPClient ($ftpId) logging in...")
                 ftp.login(username, password)
 
-                val reply = ftp.replyCode
-                if (!FTPReply.isPositiveCompletion(reply)) {
+                if (!FTPReply.isPositiveCompletion(ftp.replyCode)) {
                     ftp.disconnect()
                     Log.d(TAG, "FTPClient ($ftpId) server refused connection.")
                     callback.error("FTP server refused connection.")
                     return@execute
                 }
 
-                if (ftp is ProtectedFtpClient) {
-                    ftp.protectDataConnections()
-                }
+                if (ftp is ProtectedFtpClient) ftp.protectDataConnections()
 
                 ftp.soTimeout = 0
                 ftp.listHiddenFiles = true
@@ -195,7 +183,6 @@ class Ftp : Service() {
                         Log.e(TAG, "FTPClient ($ftpId)", disconnectError)
                     }
                 }
-
                 if (!isRetry) {
                     connect(args, callback, true)
                     return@execute
@@ -204,388 +191,162 @@ class Ftp : Service() {
             }
         }
     }
-    fun listDirectory(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                val path = args.optString(1).takeIf { !it.isNullOrEmpty() } ?: "/"
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
 
-                val files = listFiles(ftp, path)
-                Log.d(TAG, "FTPClient ($ftpId) Listing files in $path")
-                Log.d(TAG, "FTPClient ($ftpId) Found ${files.size} files.")
+    fun listDirectory(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, ftpId ->
+        val path = args.optString(1).takeIf { !it.isNullOrEmpty() } ?: "/"
+        val files = listFiles(ftp, path)
+        Log.d(TAG, "FTPClient ($ftpId) Listing files in $path")
+        Log.d(TAG, "FTPClient ($ftpId) Found ${files.size} files.")
 
-                val jsonFiles = JSONArray()
-                for (file in files) {
-                    val filename = file.name ?: continue
-                    if (filename == "." || filename == "..") continue
+        val jsonFiles = JSONArray()
+        for (file in files) {
+            val filename = file.name ?: continue
+            if (filename == "." || filename == "..") continue
 
-                    val jsonFile = JSONObject().apply {
-                        put("name", filename)
-                        put("length", file.size)
-                        put("url", joinPath(path, filename))
+            val jsonFile = JSONObject().apply {
+                put("name", filename)
+                put("length", file.size)
+                put("url", joinPath(path, filename))
 
-                        if (file.isSymbolicLink) {
-                            put("isLink", true)
-                            val linkTarget = file.link
-                            put("link", linkTarget)
-                            if (!linkTarget.isNullOrEmpty()) {
-                                val linkPath = if (linkTarget.startsWith("/")) {
-                                    linkTarget
-                                } else {
-                                    joinPath(path, linkTarget)
-                                }
-                                try {
-                                    val targetFiles = listFiles(ftp, linkPath)
-                                    if (targetFiles.isNotEmpty()) {
-                                        val targetFile = targetFiles[0]
-                                        put("isFile", targetFile.isFile)
-                                        put("isDirectory", targetFile.isDirectory)
-                                        put("url", linkPath)
-                                    } else {
-                                        put("isFile", false)
-                                        put("isDirectory", false)
-                                    }
-                                } catch (_: Exception) {
-                                    put("isFile", false)
-                                    put("isDirectory", false)
-                                }
-                            } else {
-                                put("isFile", false)
-                                put("isDirectory", false)
-                            }
-                        } else {
-                            put("isLink", false)
-                            put("isDirectory", file.isDirectory)
-                            put("isFile", file.isFile)
-                            put("link", JSONObject.NULL)
-                        }
-
-                        put("lastModified", file.timestamp?.timeInMillis ?: 0L)
-                        put("canWrite", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.WRITE_PERMISSION))
-                        put("canRead", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.READ_PERMISSION))
+                if (file.isSymbolicLink) {
+                    put("isLink", true)
+                    val linkTarget = file.link
+                    put("link", linkTarget)
+                    val linkPath = linkTarget?.takeIf { it.isNotEmpty() }?.let {
+                        if (it.startsWith("/")) it else joinPath(path, it)
                     }
-                    jsonFiles.put(jsonFile)
-                }
-                callback.success(jsonFiles)
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
-    }
-
-    fun exists(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val rawPath = args.optString(1)
-        connectionQueue(ftpId).execute {
-            val path = rawPath.takeIf { !it.isNullOrEmpty() } ?: "/"
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                val ftpFiles = listFiles(ftp, path)
-                callback.success(if (ftpFiles.isNotEmpty()) 1 else 0)
-            } catch (e: Exception) {
-                Log.e(TAG, "FTPClient ($ftpId) path: $path", e)
-                callback.error(errMessage(e))
-            }
-        }
-    }
-
-    fun sendNoOp(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        connectionQueue(ftpId).execute {
-            try {
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-                ftp.sendNoOp()
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
-    }
-
-    fun deleteFile(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val path = args.optString(1)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (path.isNullOrEmpty()) {
-                    callback.error("Path is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                ftp.deleteFile(path)
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
-    }
-
-    fun deleteDirectory(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val path = args.optString(1)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (path.isNullOrEmpty()) {
-                    callback.error("Path is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                Log.d(TAG, "Deleting directory $path")
-                emptyDirectory(path, ftp)
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
-    }
-    fun rename(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val oldPath = args.optString(1)
-        val newPath = args.optString(2)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (oldPath.isNullOrEmpty()) {
-                    callback.error("Old path is required.")
-                    return@execute
-                }
-                if (newPath.isNullOrEmpty()) {
-                    callback.error("New path is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                val parentPath = getParentPath(oldPath)
-                val ftpFiles = listFiles(ftp, parentPath)
-
-                Log.d(TAG, "Renaming $oldPath to $newPath")
-                ftp.rename(oldPath, newPath)
-
-                val newFile = listFiles(ftp, newPath)
-                if (newFile.isNotEmpty()) {
-                    callback.success(newPath)
+                    val targetFile = linkPath?.let { runCatching { listFiles(ftp, it).firstOrNull() }.getOrNull() }
+                    put("isFile", targetFile?.isFile ?: false)
+                    put("isDirectory", targetFile?.isDirectory ?: false)
+                    if (targetFile != null && linkPath != null) put("url", linkPath)
                 } else {
-                    val latestFtpFiles = listFiles(ftp, parentPath)
-                    val changedFile = latestFtpFiles.firstOrNull { latest ->
-                        ftpFiles.none { old -> old.name == latest.name }
-                    }
-
-                    if (changedFile != null) {
-                        val changedFilePath = joinPath(parentPath, changedFile.name)
-                        ftp.rename(changedFilePath, oldPath)
-                    }
-                    callback.error("Failed to rename file")
+                    put("isLink", false)
+                    put("isDirectory", file.isDirectory)
+                    put("isFile", file.isFile)
+                    put("link", JSONObject.NULL)
                 }
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
+
+                put("lastModified", file.timestamp?.timeInMillis ?: 0L)
+                put("canWrite", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.WRITE_PERMISSION))
+                put("canRead", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.READ_PERMISSION))
             }
+            jsonFiles.put(jsonFile)
+        }
+        callback.success(jsonFiles)
+    }
+    fun exists(args: JSONArray, callback: Callback) = withClient(args, callback, logErrors = true) { ftp, _ ->
+        val path = args.optString(1).takeIf { !it.isNullOrEmpty() } ?: "/"
+        callback.success(if (listFiles(ftp, path).isNotEmpty()) 1 else 0)
+    }
+
+    fun sendNoOp(args: JSONArray, callback: Callback) = withClient(args, callback, requireFtpId = false) { ftp, _ ->
+        ftp.sendNoOp()
+        callback.success()
+    }
+
+    fun deleteFile(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val path = requireArg(args, 1, "Path is required.", callback) ?: return@withClient
+        ftp.deleteFile(path)
+        callback.success()
+    }
+
+    fun deleteDirectory(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val path = requireArg(args, 1, "Path is required.", callback) ?: return@withClient
+        Log.d(TAG, "Deleting directory $path")
+        emptyDirectory(path, ftp)
+        callback.success()
+    }
+
+    fun rename(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val oldPath = requireArg(args, 1, "Old path is required.", callback) ?: return@withClient
+        val newPath = requireArg(args, 2, "New path is required.", callback) ?: return@withClient
+
+        val parentPath = getParentPath(oldPath)
+        val ftpFiles = listFiles(ftp, parentPath)
+
+        Log.d(TAG, "Renaming $oldPath to $newPath")
+        ftp.rename(oldPath, newPath)
+
+        if (listFiles(ftp, newPath).isNotEmpty()) {
+            callback.success(newPath)
+        } else {
+            val changedFile = listFiles(ftp, parentPath).firstOrNull { latest ->
+                ftpFiles.none { old -> old.name == latest.name }
+            }
+            if (changedFile != null) {
+                ftp.rename(joinPath(parentPath, changedFile.name), oldPath)
+            }
+            callback.error("Failed to rename file")
         }
     }
 
-    fun downloadFile(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val path = args.optString(1)
-        val localFilePath = args.optString(2)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (path.isNullOrEmpty()) {
-                    callback.error("Path is required.")
-                    return@execute
-                }
-                if (localFilePath.isNullOrEmpty()) {
-                    callback.error("Local file is required.")
-                    return@execute
-                }
+    fun downloadFile(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, ftpId ->
+        val path = requireArg(args, 1, "Path is required.", callback) ?: return@withClient
+        val localFilePath = requireArg(args, 2, "Local file is required.", callback) ?: return@withClient
 
-                val localFile = File(URI(localFilePath))
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
+        val localFile = File(URI(localFilePath))
+        ftp.setFileType(FTP.BINARY_FILE_TYPE)
+        if (localFile.exists()) localFile.delete()
 
-                ftp.setFileType(FTP.BINARY_FILE_TYPE)
-                if (localFile.exists()) {
-                    localFile.delete()
-                }
-
-                val found = DataConnection.transfer(ftp) {
-                    val inputStream = ftp.retrieveFileStream(path) ?: return@transfer false
-                    inputStream.use { input ->
-                        FileOutputStream(localFile).use { output ->
-                            input.copyTo(output, bufferSize = 1024)
-                        }
-                    }
-                    true
-                }
-
-                if (!found) {
-                    Log.d(TAG, "FTPClient ($ftpId) path: $path - not found")
-                    callback.error("File not found.")
-                    return@execute
-                }
-
-                if (!ftp.completePendingCommand()) {
-                    ftp.logout()
-                    ftp.disconnect()
-                    callback.error("File transfer failed.")
-                    return@execute
-                }
-
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
+        val found = DataConnection.transfer(ftp) {
+            val input = ftp.retrieveFileStream(path) ?: return@transfer false
+            input.use { inp -> FileOutputStream(localFile).use { out -> inp.copyTo(out, 1024) } }
+            true
         }
+
+        if (!found) {
+            Log.d(TAG, "FTPClient ($ftpId) path: $path - not found")
+            callback.error("File not found.")
+            return@withClient
+        }
+        if (!ftp.completePendingCommand()) {
+            ftp.logout()
+            ftp.disconnect()
+            callback.error("File transfer failed.")
+            return@withClient
+        }
+        callback.success()
     }
 
-    fun uploadFile(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val localFilePath = args.optString(1)
-        val remoteFilePath = args.optString(2)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (remoteFilePath.isNullOrEmpty()) {
-                    callback.error("Path is required.")
-                    return@execute
-                }
-                if (localFilePath.isNullOrEmpty()) {
-                    callback.error("Local file is required.")
-                    return@execute
-                }
+    fun uploadFile(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val localFilePath = requireArg(args, 1, "Local file is required.", callback) ?: return@withClient
+        val remoteFilePath = requireArg(args, 2, "Path is required.", callback) ?: return@withClient
 
-                Log.d("FTPUpload", "uploadFile: $localFilePath")
-                val localFile = File(URI(localFilePath))
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
+        Log.d("FTPUpload", "uploadFile: $localFilePath")
+        val localFile = File(URI(localFilePath))
+        ftp.setFileType(FTP.BINARY_FILE_TYPE)
+        Log.d("FTPUpload", "Destination $remoteFilePath")
 
-                ftp.setFileType(FTP.BINARY_FILE_TYPE)
-                Log.d("FTPUpload", "Destination $remoteFilePath")
-
-                val accepted = DataConnection.transfer(ftp) {
-                    FileInputStream(localFile).use { input ->
-                        val outputStream = ftp.storeFileStream(remoteFilePath) ?: return@transfer false
-                        outputStream.use { output ->
-                            input.copyTo(output, bufferSize = 1024)
-                        }
-                    }
-                    true
-                }
-
-                if (!accepted) {
-                    callback.error("File not found.")
-                    return@execute
-                }
-
-                if (!ftp.completePendingCommand()) {
-                    ftp.logout()
-                    ftp.disconnect()
-                    callback.error("File transfer failed.")
-                    return@execute
-                }
-
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
+        val accepted = DataConnection.transfer(ftp) {
+            FileInputStream(localFile).use { inp ->
+                val out = ftp.storeFileStream(remoteFilePath) ?: return@transfer false
+                out.use { inp.copyTo(it, 1024) }
             }
+            true
         }
+
+        if (!accepted) {
+            callback.error("File not found.")
+            return@withClient
+        }
+        if (!ftp.completePendingCommand()) {
+            ftp.logout()
+            ftp.disconnect()
+            callback.error("File transfer failed.")
+            return@withClient
+        }
+        callback.success()
+    }
+    fun getKeepAlive(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        callback.success(ftp.controlKeepAliveTimeout.seconds.toInt())
     }
 
-    fun getKeepAlive(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                callback.success(ftp.controlKeepAliveTimeout.seconds.toInt())
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
+    fun execCommand(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val command = requireArg(args, 1, "Command is required.", callback) ?: return@withClient
+        ftp.sendCommand(command)
+        callback.success(ftp.replyString)
     }
 
-    fun execCommand(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val command = args.optString(1)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (command.isNullOrEmpty()) {
-                    callback.error("Command is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                ftp.sendCommand(command)
-                callback.success(ftp.replyString)
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
-    }
     fun isConnected(args: JSONArray, callback: Callback) {
         val ftpId = args.optString(0)
         RuntimeBaseApplication.threadPool.execute {
@@ -598,7 +359,6 @@ class Ftp : Service() {
                     callback.error("FTP client not found.")
                     return@execute
                 }
-
                 callback.success(if (ftp.isConnected) 1 else 0)
             } catch (e: Exception) {
                 Log.e(TAG, "FTPClient", e)
@@ -611,8 +371,7 @@ class Ftp : Service() {
         val ftpId = args.optString(0)
         RuntimeBaseApplication.threadPool.execute {
             try {
-                val ftp = ftpProfiles[ftpId]
-                if (ftp != null) {
+                ftpProfiles[ftpId]?.let { ftp ->
                     ftp.disconnect()
                     ftpProfiles.remove(ftpId)
                 }
@@ -623,84 +382,63 @@ class Ftp : Service() {
         }
     }
 
-    fun createDirectory(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val path = args.optString(1)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (path.isNullOrEmpty()) {
-                    callback.error("Path is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                ftp.makeDirectory(path)
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
+    fun createDirectory(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val path = requireArg(args, 1, "Path is required.", callback) ?: return@withClient
+        ftp.makeDirectory(path)
+        callback.success()
     }
 
-    fun changeDirectory(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val path = args.optString(1)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (path.isNullOrEmpty()) {
-                    callback.error("Path is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                ftp.changeWorkingDirectory(path)
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
+    fun changeDirectory(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val path = requireArg(args, 1, "Path is required.", callback) ?: return@withClient
+        ftp.changeWorkingDirectory(path)
+        callback.success()
     }
 
-    fun changeToParentDirectory(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                ftp.changeToParentDirectory()
-                callback.success()
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
-        }
+    fun changeToParentDirectory(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        ftp.changeToParentDirectory()
+        callback.success()
     }
 
-    fun getWorkingDirectory(args: JSONArray, callback: Callback) {
+    fun getWorkingDirectory(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        callback.success(ftp.printWorkingDirectory())
+    }
+
+    fun getStat(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
+        val path = requireArg(args, 1, "Path is required.", callback) ?: return@withClient
+        val file = listFiles(ftp, path).firstOrNull() ?: run {
+            callback.error("File not found.")
+            return@withClient
+        }
+        val stat = JSONObject().apply {
+            put("isFile", file.isFile)
+            put("isValid", file.isValid)
+            put("isUnknown", file.isUnknown)
+            put("isDirectory", file.isDirectory)
+            put("isLink", file.isSymbolicLink)
+            put("linkCount", file.hardLinkCount)
+            put("length", file.size)
+            put("name", getBaseName(file.name ?: ""))
+            put("lastModified", file.timestamp?.timeInMillis ?: 0L)
+            put("link", file.link)
+            put("group", file.group)
+            put("user", file.user)
+            put("canWrite", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.WRITE_PERMISSION))
+            put("canRead", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.READ_PERMISSION))
+        }
+        callback.success(stat)
+    }
+
+    private inline fun withClient(
+        args: JSONArray,
+        callback: Callback,
+        requireFtpId: Boolean = true,
+        logErrors: Boolean = false,
+        crossinline block: (ftp: FTPClient, ftpId: String) -> Unit
+    ) {
         val ftpId = args.optString(0)
         connectionQueue(ftpId).execute {
             try {
-                if (ftpId.isNullOrEmpty()) {
+                if (requireFtpId && ftpId.isNullOrEmpty()) {
                     callback.error("FTP ID is required.")
                     return@execute
                 }
@@ -708,81 +446,33 @@ class Ftp : Service() {
                     callback.error("FTP client not found.")
                     return@execute
                 }
-
-                callback.success(ftp.printWorkingDirectory())
+                block(ftp, ftpId)
             } catch (e: Exception) {
+                if (logErrors) {
+                    Log.e(TAG, "FTPClient ($ftpId) path: ${args.optString(1)}", e)
+                }
                 callback.error(errMessage(e))
             }
         }
     }
 
-    fun getStat(args: JSONArray, callback: Callback) {
-        val ftpId = args.optString(0)
-        val path = args.optString(1)
-        connectionQueue(ftpId).execute {
-            try {
-                if (ftpId.isNullOrEmpty()) {
-                    callback.error("FTP ID is required.")
-                    return@execute
-                }
-                if (path.isNullOrEmpty()) {
-                    callback.error("Path is required.")
-                    return@execute
-                }
-                val ftp = ftpProfiles[ftpId] ?: run {
-                    callback.error("FTP client not found.")
-                    return@execute
-                }
-
-                val files = listFiles(ftp, path)
-                if (files.isEmpty()) {
-                    callback.error("File not found.")
-                    return@execute
-                }
-
-                val file = files[0]
-                val stat = JSONObject().apply {
-                    put("isFile", file.isFile)
-                    put("isValid", file.isValid)
-                    put("isUnknown", file.isUnknown)
-                    put("isDirectory", file.isDirectory)
-                    put("isLink", file.isSymbolicLink)
-                    put("linkCount", file.hardLinkCount)
-                    put("length", file.size)
-                    put("name", getBaseName(file.name ?: ""))
-                    put("lastModified", file.timestamp?.timeInMillis ?: 0L)
-                    put("link", file.link)
-                    put("group", file.group)
-                    put("user", file.user)
-                    put("canWrite", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.WRITE_PERMISSION))
-                    put("canRead", file.hasPermission(FTPFile.USER_ACCESS, FTPFile.READ_PERMISSION))
-                }
-                callback.success(stat)
-            } catch (e: Exception) {
-                callback.error(errMessage(e))
-            }
+    private fun requireArg(args: JSONArray, index: Int, errorMessage: String, callback: Callback): String? =
+        args.optString(index).takeIf { !it.isNullOrEmpty() } ?: run {
+            callback.error(errorMessage)
+            null
         }
-    }
 
     /** Runs one task at a time per connection, as FTPClient is not thread safe. */
     private fun connectionQueue(ftpId: String): Executor {
         val lock = connectionLocks.computeIfAbsent(ftpId) { Any() }
         return Executor { task ->
             RuntimeBaseApplication.threadPool.execute {
-                synchronized(lock) {
-                    task.run()
-                }
+                synchronized(lock) { task.run() }
             }
         }
     }
 
-    private fun getFtpId(
-        host: String,
-        port: Int,
-        username: String,
-        active: Boolean,
-        secure: Boolean
-    ): String =
+    private fun getFtpId(host: String, port: Int, username: String, active: Boolean, secure: Boolean): String =
         JSONArray()
             .put(if (secure) "ftps" else "ftp")
             .put(username)
@@ -796,8 +486,7 @@ class Ftp : Service() {
 
     @Throws(FTPConnectionClosedException::class, IOException::class)
     private fun emptyDirectory(directory: String, client: FTPClient) {
-        val files = listFiles(client, directory)
-        for (file in files) {
+        for (file in listFiles(client, directory)) {
             val filename = file.name ?: continue
             if (filename == "." || filename == "..") continue
             val childPath = "$directory/$filename"
@@ -812,8 +501,6 @@ class Ftp : Service() {
         client.removeDirectory(directory)
     }
 
-    private fun joinPath(p1: String, p2: String): String {
-        val base = if (p1.endsWith("/")) p1 else "$p1/"
-        return base + p2
-    }
+    private fun joinPath(p1: String, p2: String): String =
+        (if (p1.endsWith("/")) p1 else "$p1/") + p2
 }
