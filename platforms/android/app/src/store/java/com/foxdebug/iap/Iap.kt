@@ -31,8 +31,8 @@ class Iap : Service() {
 
     override fun initialize(bridgeContext: BridgeContext) {
         super.initialize(bridgeContext)
-        contextRef = WeakReference(host.context)
-        activityRef = WeakReference(host.activity)
+        contextRef = WeakReference(host?.context)
+        activityRef = WeakReference(host?.activity)
         billingClient = createBillingClient()
     }
 
@@ -62,7 +62,8 @@ class Iap : Service() {
             else -> return false
         }
 
-        host.threadPool.execute {
+        val executor = host?.threadPool ?: return false
+        executor.execute {
             when (action) {
                 "startConnection" -> startConnection(callbackContext)
                 "getProducts" -> getProducts(getStringList(args, 0), callbackContext)
@@ -371,7 +372,7 @@ class Iap : Service() {
 
     private fun sendPurchasePluginResult(result: Payload) {
         purchaseUpdated?.let { listener ->
-            result.setKeepCallback(true)
+            result.keepCallback = true
             listener.sendPayload(result)
         }
     }
