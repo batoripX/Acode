@@ -146,7 +146,7 @@ class Ftp : Service() {
                 Log.d(TAG, "FTPClient ($ftpId) connecting...")
                 ftp.connect(host, port)
                 ftp.soTimeout = LOGIN_TIMEOUT_MS
-                ftp.controlKeepAliveTimeout = Duration.ofSeconds(300)
+                ftp.controlKeepAliveTimeout = Duration.ofSeconds(300L)
 
                 if (active) {
                     Log.d(TAG, "Entering Local Active mode")
@@ -338,7 +338,7 @@ class Ftp : Service() {
         callback.success()
     }
     fun getKeepAlive(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
-        callback.success(ftp.controlKeepAliveTimeout.seconds.toInt())
+        callback.success(ftp.controlKeepAliveTimeout.toInt())
     }
 
     fun execCommand(args: JSONArray, callback: Callback) = withClient(args, callback) { ftp, _ ->
